@@ -1,5 +1,13 @@
 extends CanvasLayer
 ## In-game HUD.
+##
+## Two kinds of HUD elements:
+##   - Text/panels (hints, chapter card, spell name, boss barks, fragment log)
+##     are regular Control nodes built once in _ready() and faded in/out by
+##     simple countdown timers in _process().
+##   - Hearts, overdrive meter, boss bar and crosshair are drawn by hand every
+##     frame in _draw_hud(), since they change constantly.
+## Other scripts call the small "api" functions (hint, spell, bark, flash...).
 
 const DU = preload("res://scripts/draw_util.gd")
 const Story = preload("res://scripts/story.gd")
@@ -8,9 +16,11 @@ var level
 var canvas: Node2D
 var t := 0.0
 var boss = null
+# boss_lag: the white "recent damage" bar that slowly catches up with real HP.
 var boss_lag := 1.0
 var boss_shake := 0.0
 var meter_shake := 0.0
+# shown_hp + heart_pop: detect lost hearts so they can play a little pop animation.
 var shown_hp := 5
 var heart_pop := []
 
@@ -137,6 +147,7 @@ func _ready() -> void:
 	shown_hp = level.player.hp if level.player else 5
 
 
+## Rounded, bordered panel style shared by hint / bark / fragment boxes.
 func _panel(bg: Color, border: Color) -> PanelContainer:
 	var p := PanelContainer.new()
 	var sb := StyleBoxFlat.new()
@@ -156,11 +167,13 @@ func _panel(bg: Color, border: Color) -> PanelContainer:
 
 
 # ------------------------------------------------------------------ api
+## Show a tip in the top-left for `dur` seconds.
 func hint(text: String, dur := 7.0) -> void:
 	hint_label.text = text
 	hint_t = dur
 
 
+## Big chapter title that slides up, holds, then fades out.
 func chapter_card(text: String) -> void:
 	card_label.text = text
 	var tw := create_tween()
@@ -171,6 +184,7 @@ func chapter_card(text: String) -> void:
 	tw.tween_property(card_label, "modulate:a", 0.0, 0.8)
 
 
+## Attack-pattern name banner at the start of each boss phase.
 func spell(text: String) -> void:
 	spell_label.text = "✦ " + text + " ✦"
 	spell_t = 3.2
@@ -195,17 +209,21 @@ func boss_hit() -> void:
 	boss_shake = 0.25
 
 
+## Shake the meter + soft sound when Burst is pressed without a full meter.
 func meter_nudge() -> void:
 	meter_shake = 0.3
 	Game.sfx("menu_move", -6.0, 0.6)
 
 
+## Full-screen colour flash that fades out (damage, burst, boss death).
 func flash(c: Color, dur: float) -> void:
 	flash_rect.color = c
 	var tw := create_tween()
 	tw.tween_property(flash_rect, "color:a", 0.0, dur)
 
 
+## Short boss line with portrait, typed out over time.
+## `line` is [speaker, expression, text], same format as story.gd dialogue.
 func bark(line: Array) -> void:
 	bark_who = line[0]
 	bark_name.text = Story.NAMES.get(bark_who, "")
@@ -218,6 +236,7 @@ func bark(line: Array) -> void:
 	bark_t = 3.2 + bark_full.length() * 0.035
 
 
+## Shows the text of a newly found memory fragment.
 func fragment(id: int) -> void:
 	frag_label.text = Story.FRAGMENTS[id] if id < Story.FRAGMENTS.size() else ""
 	frag_t = 9.0
@@ -227,6 +246,8 @@ func fragment(id: int) -> void:
 # ------------------------------------------------------------------ per-frame
 func _process(delta: float) -> void:
 	t += delta
+	# Real-time delta: undo Engine.time_scale so HUD timers run at normal speed
+	# during slow-mo and hitstop.
 	var rd: float = delta / maxf(Engine.time_scale, 0.05)
 	hint_t -= rd
 	hint_panel.modulate.a = move_toward(hint_panel.modulate.a, 1.0 if hint_t > 0.0 else 0.0, rd * 4.0)
@@ -240,7 +261,8 @@ func _process(delta: float) -> void:
 		var before := int(bark_shown)
 		bark_shown += rd * 50.0
 		bark_text.text = bark_full.substr(0, int(bark_shown))
-		if int(bark_shown) / 3 != before / 3:
+		# A babble "voice" blip every 3 letters.
+		if floori(bark_shown / 3.0) != floori(before / 3.0):
 			Game.voice(bark_who)
 	frag_t -= rd
 	if frag_t > 0.0 and Input.is_action_just_pressed("interact"):
@@ -250,6 +272,7 @@ func _process(delta: float) -> void:
 	boss_shake = max(0.0, boss_shake - rd)
 	meter_shake = max(0.0, meter_shake - rd)
 	if boss != null and is_instance_valid(boss):
+		# Damage bar drains toward the real HP at a fixed rate.
 		boss_lag = move_toward(boss_lag, boss.hp / boss.max_hp, rd * 0.35)
 		expose_label.visible = boss.exposed
 		var pulse := 0.5 + 0.5 * sin(t * 12.0)
@@ -262,6 +285,7 @@ func _process(delta: float) -> void:
 	if pl:
 		burst_label.visible = pl.overdrive >= 100.0
 		burst_label.modulate.a = 0.6 + 0.4 * sin(t * 8.0)
+		# One pop animation per heart just lost.
 		if pl.hp < shown_hp:
 			for i in range(pl.hp, shown_hp):
 				heart_pop.append({"i": i, "t": 0.4})
@@ -276,6 +300,8 @@ func _process(delta: float) -> void:
 	canvas.queue_redraw()
 
 
+## Drawn every frame on `canvas`: hearts, overdrive meter, fragment counter,
+## boss bar and the custom crosshair.
 func _draw_hud() -> void:
 	var pl = level.player
 	if pl == null:
@@ -286,6 +312,7 @@ func _draw_hud() -> void:
 		var p := Vector2(30 + i * 30, 28)
 		var full: bool = i < pl.hp
 		var s := 11.0
+		# Hearts throb when you're down to the last two.
 		if full and pl.hp <= 2:
 			s += sin(t * 9.0) * 1.2
 		if full:
@@ -336,12 +363,15 @@ func _draw_hud() -> void:
 			var tk: float = clamp(boss.expose_t / boss.EXPOSE_TIME, 0.0, 1.0)
 			c.draw_rect(Rect2(br.position + Vector2(0, br.size.y + 5), Vector2(br.size.x * tk, 4)), Color("fff3c0"))
 		c.draw_rect(Rect2(br.position, Vector2(br.size.x * frac, 4)), Color(1, 1, 1, 0.35))
+		# Gold ticks mark where the next phases begin.
 		for ph in boss.phases:
 			var at: float = ph.at
 			if at < 1.0:
 				var x: float = br.position.x + br.size.x * at
 				c.draw_line(Vector2(x, br.position.y - 3), Vector2(x, br.end.y + 3), Color("ffcf5c"), 2.0)
 	# crosshair
+	# Crosshair colour tells the player what a grapple would hit:
+	# cyan = swingable, red = enemy, grey = can't grapple, faint = nothing in range.
 	if not canvas.get_meta("cursor_hidden", false):
 		var m := get_viewport().get_mouse_position()
 		var col := Color.WHITE

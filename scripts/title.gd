@@ -1,5 +1,9 @@
 extends Node2D
 ## Title screen.
+##
+## Background, petals and floating portraits are animated in _process/_draw.
+## The menu content changes depending on the save: "Continue" only with a
+## save, "Chapter Select" only once a chapter has been finished.
 
 const MenuS = preload("res://scripts/menu.gd")
 const DU = preload("res://scripts/draw_util.gd")
@@ -81,6 +85,7 @@ func _main_menu() -> void:
 		controls_box = null
 	portrait.visible = true
 	var items := []
+	# Show the chapter name without its subtitle, e.g. "Continue — Chapter 1".
 	if Game.has_save() and int(Game.data.chapter) < Game.CHAPTERS.size():
 		items.append({"text": "Continue — " + Game.CHAPTER_TITLES[int(Game.data.chapter)].split(" — ")[0], "action": _continue})
 	items.append({"text": "New Game", "action": _new_game})
@@ -99,12 +104,14 @@ func _continue() -> void:
 	Game.main.start_chapter(int(Game.data.chapter), int(Game.data.checkpoint), false)
 
 
+## Wipes progress (keeps the "cleared" flag) and starts the prologue with its intro.
 func _new_game() -> void:
 	menu.enabled = false
 	Game.new_game()
 	Game.main.start_chapter(0, -1, true)
 
 
+## Lists every chapter reached so far (all of them after beating the game).
 func _chapters() -> void:
 	var items := []
 	var mx: int = int(Game.data.get("max_chapter", 0))
@@ -142,6 +149,7 @@ func _process(delta: float) -> void:
 	queue_redraw()
 
 
+## Two scrolling background layers at different speeds give a parallax effect.
 func _draw() -> void:
 	var sz := Vector2(1072, 604)
 	var ox := -fposmod(t * 8.0, sz.x)

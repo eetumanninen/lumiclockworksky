@@ -1,17 +1,26 @@
 extends Node2D
 ## City guard machines: turret, drone, spinner. One grapple-strike destroys them.
+##
+## Enemies are plain Node2Ds updated by level.gd (not physics bodies). They
+## only act while near the camera (`active`), so off-screen enemies don't
+## fire bullets the player can't see. Bullet difficulty scales with the
+## chapter's `tier` (0 in the prologue up to 4 in the final chapter).
 
 const DU = preload("res://scripts/draw_util.gd")
 const BS = preload("res://scripts/bullets.gd")
 
 var level
 var kind := "turret"
+# Duck-typed flags other scripts check: is_enemy marks grapple targets and
+# contact damage; pickups share the same fields set to false.
 var is_enemy := true
 var alive := true
 var active := false
 var radius := 14.0
+# home: spawn point (for resets and to leash drones). mount: which wall a turret is attached to.
 var home := Vector2.ZERO
 var mount := Vector2.UP
+# timer counts down to the next attack; charge (0-1) drives the "about to fire" glow.
 var timer := 1.0
 var charge := 0.0
 var t := 0.0
@@ -31,6 +40,8 @@ func _ready() -> void:
 			"archive": Color("6fb0e8"), "heart": Color("ff4d6d")}.get(level.theme, Color("ff8fb8"))
 
 
+## Runs once the whole level exists, so turrets can look at the tiles around
+## them and attach to the nearest floor, ceiling or wall.
 func on_level_ready() -> void:
 	if kind == "turret":
 		var T: float = level.T
@@ -50,6 +61,7 @@ func on_level_ready() -> void:
 	radius = 15.0 if kind != "spinner" else 17.0
 
 
+## Called by level.gd on player respawn: everything comes back.
 func reset() -> void:
 	alive = true
 	position = home
@@ -58,6 +70,7 @@ func reset() -> void:
 	visible = true
 
 
+## Any strike kills in one hit. Returns true so the player knows it was a kill.
 func hit(_dir: Vector2) -> bool:
 	if not alive:
 		return false
@@ -74,6 +87,7 @@ func update(dt: float) -> void:
 		return
 	t += dt
 	flash = max(0.0, flash - dt)
+	# Only simulate when within roughly one screen of the camera.
 	var cc: Vector2 = level.cam.center
 	active = absf(position.x - cc.x) < 560.0 and absf(position.y - cc.y) < 360.0
 	if not active:
@@ -83,10 +97,13 @@ func update(dt: float) -> void:
 	var tier: int = level.tier
 	var B = level.bullets
 	match kind:
+		# Turret: turn smoothly toward Lumi, then fire a fan of orbs.
+		# Won't shoot through walls.
 		"turret":
 			var want := (pp - position).angle()
 			ang = lerp_angle(ang, want, 1.0 - exp(-dt * 6.0))
 			timer -= dt
+			# Glow ramps up during the last 0.45s as a warning to the player.
 			if timer < 0.45:
 				charge = 1.0 - timer / 0.45
 			if timer <= 0.0:
@@ -98,12 +115,15 @@ func update(dt: float) -> void:
 					if tier >= 3:
 						B.fan(position, ang, 3, 0.4, 120.0, BS.RICE, Color("6ff5ff"))
 		"drone":
+			# Drone: hover above and to the side of Lumi, but never stray more
+			# than 170px from home; fire a ring of bullets periodically.
 			bob_ph += dt
 			var side := signf(position.x - pp.x)
 			if side == 0.0:
 				side = 1.0
 			var goal := pp + Vector2(side * 150.0, -110.0)
 			goal = home + (goal - home).limit_length(170.0)
+			# Exponential smoothing: 1 - exp(-dt * k) makes the lerp frame-rate independent.
 			position = position.lerp(goal + Vector2(0, sin(bob_ph * 2.5) * 8.0), 1.0 - exp(-dt * 1.4))
 			timer -= dt
 			if timer < 0.4:
@@ -116,11 +136,14 @@ func update(dt: float) -> void:
 					if tier >= 1:
 						B.fan(position, B.aim(position), 3, 0.3, 190.0, BS.RICE, Color("6ff5ff"))
 		"spinner":
+			# Spinner: alternates between spraying a rotating spiral and resting,
+			# which gives the player a window to approach.
 			timer -= dt
 			if spin_on:
 				spin_a += dt * 2.6
+				# Fires roughly every 0.11s.
 				if fmod(t, 0.11) < dt:
-					var arms := 2 + tier / 2
+					var arms := 2 + floori(tier / 2.0)
 					for i in arms:
 						B.shoot(position, spin_a + TAU * i / arms, 115.0 + 8.0 * tier, BS.STAR, col, {"spin": 4.0})
 				if timer <= 0.0:
@@ -132,6 +155,7 @@ func update(dt: float) -> void:
 	queue_redraw()
 
 
+## Hand-drawn look for each enemy type. `charge` brightens the eye/glow as a tell.
 func _draw() -> void:
 	if not alive:
 		return

@@ -1,5 +1,8 @@
 extends "res://scripts/boss.gd"
 ## Vesper, Keeper of the Blooms — chapter 2.
+##
+## Teleports around the arena. `fade` drives her transparency while
+## teleporting; `parasol` opens during the later phases.
 
 const LAV := Color("b9a3e8")
 const ROSE := Color("ff8fb8")
@@ -25,6 +28,7 @@ func tick(dt: float) -> void:
 	spin += dt * (1.0 + parasol * 3.0)
 
 
+## Fade out, move, fade back in. Returns false if the phase ended mid-teleport.
 func teleport(to: Vector2) -> bool:
 	level.fx.burst(position, ROSE, 14, 160.0)
 	Game.sfx("zip", -6.0, 1.3)
@@ -42,6 +46,7 @@ func teleport(to: Vector2) -> bool:
 func run_phase(p: int) -> void:
 	match p:
 		0:
+			# Phase 1: teleport, twin counter-rotating petal spirals, then aimed fans.
 			while true:
 				if not await teleport(rand_spot()): return
 				var a := randf() * TAU
@@ -58,6 +63,8 @@ func run_phase(p: int) -> void:
 				if not await wait(0.4): return
 				if not await expose(): return
 		1:
+			# Phase 2: petal rain from the ceiling (snaking via wave_amp),
+			# occasional rings, then aimed rice fans.
 			if not await teleport(c + Vector2(0, -150)): return
 			parasol = 1.0
 			while true:
@@ -82,6 +89,8 @@ func run_phase(p: int) -> void:
 				parasol = 1.0
 				target = c + Vector2(randf_range(-220, 220), -150)
 		2:
+			# Phase 3: four rotating lasers in a cross, petal rings, then
+			# flower bursts at random spots.
 			if not await teleport(c): return
 			parasol = 1.0
 			bark(2)

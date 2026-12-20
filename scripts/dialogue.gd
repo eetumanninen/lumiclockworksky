@@ -1,5 +1,12 @@
 extends CanvasLayer
 ## Visual-novel style dialogue with portraits, typewriter text and Celeste-style voice babble.
+##
+## Usage: `await dlg.run(Story.D.some_scene)`. A scene is an array of lines,
+## each [speaker, expression, text]. The expression picks the portrait file
+## (assets/portraits/<speaker>_<expression>.png). Speaker "narr" shows
+## centred narration on a dark screen instead of the text box. Lines whose
+## first entry starts with "!" are commands (e.g. ["!music", "sad"]).
+## process_mode ALWAYS lets dialogue run while the game is paused/frozen.
 
 signal finished
 
@@ -15,10 +22,13 @@ var name_label: Label
 var text_label: Label
 var arrow: Label
 var narr_label: Label
+# Two portrait slots: 0 = left, 1 = right (story.gd SIDE decides who goes where).
 var portraits := []   # [left, right] TextureRect
 var port_who := ["", ""]
 var hint_label: Label
 
+# Current scene, the line index, and typewriter progress (`shown` is fractional
+# so the reveal speed is independent of the frame rate).
 var lines: Array = []
 var idx := 0
 var full := ""
@@ -33,6 +43,8 @@ var skip_all := false
 var _box_sb: StyleBoxFlat
 
 
+## Builds the dialogue UI once: dimmer, cinematic letterbox bars, two portraits,
+## text box with name plate, the "next" arrow and the narration label.
 func _ready() -> void:
 	layer = 20
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -51,15 +63,15 @@ func _ready() -> void:
 	bars_bot.position = Vector2(0, 540)
 	add_child(bars_bot)
 	for i in 2:
-		var tr := TextureRect.new()
-		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
-		tr.size = Vector2(290, 345)
-		tr.flip_h = i == 1 and false
-		tr.modulate.a = 0.0
-		tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		add_child(tr)
-		portraits.append(tr)
+		var portrait_rect := TextureRect.new()
+		portrait_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		portrait_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
+		portrait_rect.size = Vector2(290, 345)
+		portrait_rect.flip_h = i == 1 and false
+		portrait_rect.modulate.a = 0.0
+		portrait_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		add_child(portrait_rect)
+		portraits.append(portrait_rect)
 	portraits[0].position = Vector2(20, 120)
 	portraits[1].position = Vector2(650, 120)
 	box = PanelContainer.new()
@@ -117,7 +129,9 @@ func _ready() -> void:
 	add_child(hint_label)
 
 
+## Plays a whole scene and returns when it's finished (awaits the `finished` signal).
 func run(seq: Array) -> void:
+	# Debug flag to skip all dialogue for automated testing.
 	if Game.debug.has("nodialog"):
 		await get_tree().process_frame
 		return
@@ -154,6 +168,8 @@ func _close() -> void:
 	finished.emit()
 
 
+## Advances to the next line: runs any "!" commands first, then sets up the
+## text, name plate colour, portrait slide-in and dims the listener's portrait.
 func _next() -> void:
 	idx += 1
 	while idx < lines.size() and String(lines[idx][0]).begins_with("!"):
@@ -197,6 +213,7 @@ func _next() -> void:
 	name_label.text = Story.NAMES.get(who, who)
 	text_label.text = full
 	text_label.visible_characters = 0
+	# Slide the portrait in only when a new character takes this side.
 	var side: int = Story.SIDE.get(who, 1)
 	speaking_side = side
 	name_plate.position.x = 84.0 if side == 0 else 876.0 - max(name_plate.size.x, 120.0)
@@ -224,11 +241,16 @@ func _next() -> void:
 	tw2.tween_property(pr, "scale", Vector2(1.0, 1.0), 0.12)
 
 
+## Typewriter effect with natural pauses after sentence ends and commas.
+## Advance: first press completes the line, second press goes to the next one.
 func _process(delta: float) -> void:
 	if not active:
 		return
 	t += delta
+	# Real-time delta so typing speed isn't affected by slow-mo.
 	var rd: float = delta / maxf(Engine.time_scale, 0.05)
+	# Tab skips the rest of the scene, but still applies any music change so
+	# the game ends up in the right state.
 	if Input.is_action_just_pressed("skip"):
 		skip_all = true
 	if skip_all:

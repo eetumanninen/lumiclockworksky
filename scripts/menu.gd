@@ -1,5 +1,11 @@
 extends Control
 ## Keyboard + mouse menu. Items: {text, type: button|slider|toggle|choice, action, get, set, options}
+##
+## A reusable vertical menu used by the title and pause screens. Instead of
+## one Button node per entry, each item is a dictionary. Getter/setter
+## callables (`get` / `set`) let a slider or toggle read and write a setting
+## directly, so option screens are just data (see option_items below).
+## Left/right changes values; OK activates buttons.
 
 var items: Array = []
 var labels: Array = []
@@ -16,6 +22,7 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 
+## Replaces the menu's entries and creates one label per item.
 func set_items(arr: Array) -> void:
 	for l in labels:
 		l.queue_free()
@@ -30,6 +37,7 @@ func set_items(arr: Array) -> void:
 	_refresh()
 
 
+## Label text for an item, including the current value (e.g. "Music  ‹ ■■■□ ›").
 func _value_text(it: Dictionary) -> String:
 	match it.get("type", "button"):
 		"slider":
@@ -43,6 +51,7 @@ func _value_text(it: Dictionary) -> String:
 	return it.text
 
 
+## Re-colours the selected entry and redraws the highlight bar.
 func _refresh() -> void:
 	for i in labels.size():
 		var l: Label = labels[i]
@@ -53,6 +62,7 @@ func _refresh() -> void:
 	queue_redraw()
 
 
+## Left/right on a slider/toggle/choice: change the value, apply and save it right away.
 func _adjust(dir: int) -> void:
 	var it: Dictionary = items[sel]
 	match it.get("type", "button"):
@@ -72,6 +82,7 @@ func _adjust(dir: int) -> void:
 	_refresh()
 
 
+## OK pressed: run a button's action, or step a value forward.
 func _activate() -> void:
 	var it: Dictionary = items[sel]
 	match it.get("type", "button"):
@@ -101,6 +112,8 @@ func _process(delta: float) -> void:
 	elif Input.is_action_just_pressed("ui_ok2"):
 		_activate()
 		return
+	# Mouse: hover selects (only when the mouse actually moved, so keyboard
+	# selection isn't overridden by a still cursor); click activates.
 	# mouse
 	var m := get_local_mouse_position()
 	if m != _last_mouse:
@@ -119,9 +132,11 @@ func _process(delta: float) -> void:
 	queue_redraw()
 
 
+# Starts true so a click that opened this menu doesn't also activate an item.
 var _was_down := true
 
 
+## Highlight bar + bouncing diamond cursor behind the selected item.
 func _draw() -> void:
 	if items.is_empty() or not enabled:
 		return
@@ -137,6 +152,8 @@ func _draw() -> void:
 	draw_colored_polygon(PackedVector2Array([c + Vector2(0, -6), c + Vector2(5, 0), c + Vector2(0, 6), c + Vector2(-5, 0)]), Color("fff0f6"))
 
 
+## The Options screen as data. Shared by title and pause menus; `back_cb`
+## is what "Back" does in each context.
 static func option_items(back_cb: Callable) -> Array:
 	var s: Dictionary = Game.settings
 	return [
@@ -153,6 +170,7 @@ static func option_items(back_cb: Callable) -> Array:
 	]
 
 
+# Rows for the controls panel: [action, keys].
 const CONTROLS := [
 	["Move", "A / D"],
 	["Jump  (hold for higher)", "Space"],

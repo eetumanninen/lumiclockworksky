@@ -1,8 +1,17 @@
 extends Node2D
 ## Particles & impact effects (additive glow layer + normal layer).
+##
+## A lightweight particle system like bullets.gd: particles are small data
+## objects (class P) updated in one loop. Bright kinds (DOT, SPARK, STREAK) are
+## drawn on an additive-blended child node so overlapping light adds up and
+## glows; soft kinds (DUST, RING, SHOCK, SLASH) are drawn normally.
+## The public helpers (dust, sparks, burst, ring, slash, shockwave, explode)
+## are what other scripts call; they just spawn mixes of particles.
 
 enum {DOT, SPARK, RING, SLASH, DUST, SHOCK, STREAK}
 
+# One particle. size -> size_end over its life; drag is the fraction of
+# velocity left after one second (0.05 = slows down quickly).
 class P:
 	var pos := Vector2.ZERO
 	var vel := Vector2.ZERO
@@ -36,6 +45,7 @@ func _ready() -> void:
 	light_tex = Game.tex("fx/light")
 
 
+## Creates a particle. Capped at 1500 so a big explosion can't tank the frame rate.
 func _add(kind: int, pos: Vector2, vel: Vector2, life: float, size: float, col: Color, size_end := 0.0, drag := 0.05, grav := 0.0) -> P:
 	var p := P.new()
 	p.kind = kind
@@ -55,23 +65,26 @@ func _add(kind: int, pos: Vector2, vel: Vector2, life: float, size: float, col: 
 	return p
 
 
+## Footstep / landing puffs that drift upward.
 func dust(pos: Vector2, n := 3) -> void:
 	for i in n:
 		_add(DUST, pos + Vector2(randf_range(-6, 6), randf_range(-2, 0)), Vector2(randf_range(-60, 60), randf_range(-50, -10)),
 				randf_range(0.3, 0.5), randf_range(3, 5), Color(1, 1, 1, 0.75), 7.0, 0.02, -20.0)
 
 
+## Fast streaks that fall with gravity (metal hitting metal).
 func sparks(pos: Vector2, col: Color, n := 6) -> void:
 	for i in n:
 		var a := randf() * TAU
 		_add(STREAK, pos, Vector2.from_angle(a) * randf_range(120, 320), randf_range(0.18, 0.35), 2.2, col, 0.0, 0.01, 300.0)
 
 
+## General-purpose pop: glowing dots plus a few sparkles.
 func burst(pos: Vector2, col: Color, n := 12, spd := 200.0) -> void:
 	for i in n:
 		var a := randf() * TAU
 		_add(DOT, pos, Vector2.from_angle(a) * randf_range(spd * 0.3, spd), randf_range(0.3, 0.7), randf_range(2.5, 5.0), col, 0.0, 0.03, 120.0)
-	for i in n / 2:
+	for i in floori(n / 2.0):
 		var a := randf() * TAU
 		_add(SPARK, pos, Vector2.from_angle(a) * randf_range(40, spd * 0.6), randf_range(0.4, 0.8), randf_range(6, 11), col.lightened(0.4), 0.0, 0.02)
 
@@ -84,6 +97,7 @@ func ring(pos: Vector2, col: Color, r: float, life: float) -> void:
 	_add(RING, pos, Vector2.ZERO, life, 4.0, col, r)
 
 
+## Zip-strike hit: a squashed arc + flash.
 func slash(pos: Vector2, ang: float) -> void:
 	var p := _add(SLASH, pos, Vector2.ZERO, 0.2, 46.0, Color.WHITE, 60.0)
 	p.rot = ang
@@ -92,22 +106,24 @@ func slash(pos: Vector2, ang: float) -> void:
 	_add(DOT, pos, Vector2.ZERO, 0.12, 40.0, Color(1, 1, 1, 0.9), 70.0)
 
 
+## Overdrive Burst: two big expanding rings.
 func shockwave(pos: Vector2) -> void:
 	_add(SHOCK, pos, Vector2.ZERO, 0.7, 10.0, Color(1, 0.7, 0.9), 700.0)
 	_add(SHOCK, pos, Vector2.ZERO, 0.5, 10.0, Color(0.6, 1, 1), 480.0)
 	burst(pos, Color("ff8fb8"), 30, 420.0)
 
 
-func explode(pos: Vector2, col: Color, scale := 1.0) -> void:
-	burst(pos, col, int(18 * scale), 260.0 * scale)
-	sparks(pos, Color.WHITE, int(8 * scale))
-	ring(pos, col, 60.0 * scale, 0.35)
-	_add(DOT, pos, Vector2.ZERO, 0.18, 30.0 * scale, Color(1, 1, 1, 0.9), 80.0 * scale)
-	for i in int(5 * scale):
-		_add(DUST, pos + Vector2(randf_range(-14, 14), randf_range(-14, 14)) * scale, Vector2(randf_range(-40, 40), randf_range(-60, -10)),
-				randf_range(0.5, 0.9), 8.0 * scale, Color(1, 1, 1, 0.6), 22.0 * scale, 0.03, -30.0)
+func explode(pos: Vector2, col: Color, power := 1.0) -> void:
+	burst(pos, col, int(18 * power), 260.0 * power)
+	sparks(pos, Color.WHITE, int(8 * power))
+	ring(pos, col, 60.0 * power, 0.35)
+	_add(DOT, pos, Vector2.ZERO, 0.18, 30.0 * power, Color(1, 1, 1, 0.9), 80.0 * power)
+	for i in int(5 * power):
+		_add(DUST, pos + Vector2(randf_range(-14, 14), randf_range(-14, 14)) * power, Vector2(randf_range(-40, 40), randf_range(-60, -10)),
+				randf_range(0.5, 0.9), 8.0 * power, Color(1, 1, 1, 0.6), 22.0 * power, 0.03, -30.0)
 
 
+## drag uses pow(drag, dt) so slowdown is the same at any frame rate.
 func update(dt: float) -> void:
 	var keep: Array = []
 	for p in parts:
@@ -125,6 +141,7 @@ func update(dt: float) -> void:
 
 
 func _draw() -> void:
+	# k goes 1 -> 0 over the particle's life; used to fade and shrink.
 	for p in parts:
 		var k: float = p.life / p.max_life
 		var s: float = lerpf(p.size_end, p.size, k) if p.size_end > 0.0 else p.size * k

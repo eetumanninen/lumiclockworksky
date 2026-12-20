@@ -1,5 +1,9 @@
 extends CanvasLayer
 ## Pause menu.
+##
+## Pausing sets get_tree().paused, which stops every node except those with
+## PROCESS_MODE_ALWAYS (this layer, the Game singleton, dialogue). The menu has
+## sub-screens (Controls, Options) that reuse the same menu node.
 const MenuS = preload("res://scripts/menu.gd")
 var level
 var dim: ColorRect
@@ -24,6 +28,8 @@ func _ready() -> void:
 	visible = false
 
 
+# The frame the menu opened on, so the same Esc press that opened it can't
+# immediately close it again.
 var opened_frame := -1
 
 
@@ -67,6 +73,8 @@ func _options() -> void:
 	menu.set_items(MenuS.option_items(_main))
 
 
+## Unpause. A brief input freeze stops the click that pressed "Resume" from
+## also firing the grapple.
 func close() -> void:
 	visible = false
 	level.hud.side_stack.visible = true
@@ -74,6 +82,8 @@ func close() -> void:
 	level.player.freeze_input()
 
 
+## Retry / Quit set level.ending so the level ignores further input while
+## main.gd fades to the next scene.
 func _retry() -> void:
 	close()
 	level.ending = true
@@ -87,5 +97,6 @@ func _quit() -> void:
 
 
 func _process(_d: float) -> void:
+	# Esc only closes from the top-level menu (5 items), not from sub-screens.
 	if visible and Engine.get_process_frames() != opened_frame and Input.is_action_just_pressed("pause") and menu.items.size() == 5:
 		close()

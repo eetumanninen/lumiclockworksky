@@ -1,5 +1,10 @@
 extends "res://scripts/boss.gd"
 ## The Heart of Halcyon — Papa's fear, and finally Papa himself.
+##
+## The final boss. Phases 1-3 are "fears"; phase 4 is the emotional turn:
+## the boss becomes Papa, stops dealing contact damage, the music softens and
+## the attacks slow down into gentle heart patterns. `calm` (0 -> 1) blends the
+## visuals from angry red to soft pink during that last phase.
 
 const RED := Color("ff4d6d")
 const GOLDC := Color("ffd27a")
@@ -28,6 +33,9 @@ func tick(dt: float) -> void:
 		calm = move_toward(calm, 1.0, dt * 0.5)
 
 
+## Phase 4 overrides the normal phase change: no "spell" sound or bark, a
+## soft white flash instead, the HUD name changes to "Papa", and the title
+## theme plays. Other phases use the base class version.
 func enter_phase(p: int) -> void:
 	if p == 3:
 		_close_window()
@@ -48,9 +56,12 @@ func enter_phase(p: int) -> void:
 	super.enter_phase(p)
 
 
+## Fires bullets in a heart shape: each point on the heart outline becomes a
+## bullet whose speed is scaled by its distance from the centre, so the shape
+## keeps growing outward without distorting.
 func _heart(spd: float, col: Color, n := 28) -> void:
 	var pts := DU.heart_pts(Vector2.ZERO, 1.0)
-	for i in range(0, pts.size(), max(1, 32 / n)):
+	for i in range(0, pts.size(), max(1, floori(32.0 / n))):
 		var v: Vector2 = pts[i]
 		B.shoot(position, v.angle(), spd * v.length(), BS.ORB, col)
 	Game.sfx("shot", -8.0)
@@ -59,6 +70,7 @@ func _heart(spd: float, col: Color, n := 28) -> void:
 func run_phase(p: int) -> void:
 	match p:
 		0:
+			# Phase 1 "Don't Fall": rings, aimed fans, then falling rain.
 			while true:
 				target = rand_spot()
 				if not await wait(0.6): return
@@ -76,6 +88,7 @@ func run_phase(p: int) -> void:
 				if not await wait(0.6): return
 				if not await expose(): return
 		1:
+			# Phase 2 "Don't Leave": rotating lasers plus petal spirals.
 			target = c + Vector2(0, -40)
 			if not await wait(0.8): return
 			while true:
@@ -97,6 +110,7 @@ func run_phase(p: int) -> void:
 					if not await wait(0.8): return
 				if not await expose(): return
 		2:
+			# Phase 3 "Don't Forget": homing stars, a 3-armed sweep, then a card wall.
 			target = c
 			if not await wait(0.8): return
 			while true:
@@ -121,6 +135,7 @@ func run_phase(p: int) -> void:
 				if not await wait(1.0): return
 				if not await expose(): return
 		3:
+			# Phase 4 "Lullaby": slow hearts while Papa's lines appear on the HUD.
 			target = c + Vector2(0, -20)
 			if not await wait(1.5): return
 			while true:
@@ -139,6 +154,7 @@ func run_phase(p: int) -> void:
 func _draw() -> void:
 	var base := RED.lerp(Color("ffd0dc"), calm)
 	_draw_shadow_glow(base.lerp(GOLDC, 0.3), 50.0)
+	# Heartbeat: sin^8 makes a sharp, short pulse instead of a smooth wobble.
 	var beat := 1.0 + 0.06 * pow(maxf(0.0, sin(t * 4.0)), 8.0) * (1.0 - calm * 0.5)
 	# rotating rings
 	for i in 3:

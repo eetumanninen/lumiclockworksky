@@ -1,7 +1,17 @@
 extends RefCounted
 ## All dialogue. Each line: [speaker, expression, text]. Speaker "narr" = narration card.
 ## Lines starting with "!" are commands: ["!music", name], ["!wait", seconds], ["!sfx", name], ["!flash"].
+##
+## This file is pure data (no logic), kept separate so the writing can be
+## edited without touching game code. Who reads what:
+##   D               -> dialogue.gd, played by level.gd / ending.gd
+##   BARKS           -> boss.gd / boss_core.gd, shown in the HUD mid-fight
+##   FRAGMENTS       -> hud.gd, when a memory fragment is picked up
+##   TRIGGERS        -> level.gd, keyed by the digits 1-9 placed in the maps
+##   CHAPTER_START   -> level.gd, the conversation that opens each chapter
+## Expressions in each line pick a portrait: assets/portraits/<speaker>_<expression>.png
 
+## Display names and name-plate colours per speaker id.
 const NAMES := {
 	"lumi": "Lumi", "pip": "Pip", "papa": "Papa", "core": "Heart of Halcyon", "kettle": "Steamwarden Kettle",
 	"vesper": "Vesper", "noor": "Archivist Noor", "narr": "",
@@ -13,6 +23,7 @@ const COLORS := {
 ## which side the portrait stands on
 const SIDE := {"lumi": 0, "pip": 1, "papa": 1, "core": 1, "kettle": 1, "vesper": 1, "noor": 1}
 
+## Every conversation in the game, keyed by scene id.
 const D := {
 	"intro": [
 		["!music", "title"],
@@ -240,5 +251,6 @@ const TRIGGERS := {
 	},
 }
 
+## Opening conversation for each chapter (skipped when resuming from a checkpoint).
 const CHAPTER_START := {"prologue": "prologue_start", "steam": "steam_start", "garden": "garden_start",
 		"archive": "archive_start", "heart": "heart_start"}

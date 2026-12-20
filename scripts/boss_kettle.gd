@@ -1,5 +1,8 @@
 extends "res://scripts/boss.gd"
 ## Steamwarden Kettle — chapter 1.
+##
+## A big teapot. Each phase is one loop: attack sequence -> expose() -> repeat.
+## `lid` pops up when firing (purely visual tell).
 
 const COP := Color("d98a52")
 var lid := 0.0
@@ -18,6 +21,7 @@ func setup() -> void:
 	]
 
 
+## Where the spout is, for aimed shots and steam puffs.
 func spout() -> Vector2:
 	return position + Vector2(46, -22)
 
@@ -33,11 +37,13 @@ func tick(dt: float) -> void:
 func run_phase(p: int) -> void:
 	match p:
 		0:
+			# Phase 1: alternating bursts of rings and aimed fans from the spout.
 			while true:
 				target = rand_spot()
 				if not await wait(0.7): return
 				for k in 4:
 					lid = 1.0
+					# Offsetting each ring's angle (k * 0.2) makes them interlock into a lattice.
 					B.ring(position, 16, 140.0, BS.ORB, Color("ff9a5c"), k * 0.2)
 					if not await wait(0.42): return
 				for k in 3:
@@ -52,6 +58,8 @@ func run_phase(p: int) -> void:
 				if not await wait(0.5): return
 				if not await expose(): return
 		1:
+			# Phase 2: hover top centre and fire a double spiral, then rings that
+			# freeze mid-air and relaunch at Lumi (stop_at / go_at).
 			target = c + Vector2(0, -110)
 			if not await wait(0.8): return
 			while true:
@@ -73,6 +81,7 @@ func run_phase(p: int) -> void:
 				if not await expose(): return
 				target = c + Vector2(randf_range(-200, 200), -110)
 		2:
+			# Phase 3: big bouncing orbs + rings, then floor geysers with one safe gap.
 			target = c + Vector2(0, -60)
 			bark(2)
 			if not await wait(0.8): return

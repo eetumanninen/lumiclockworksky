@@ -1,10 +1,15 @@
 extends Node2D
 ## Checkpoint lanterns, hearts, memory fragments and the chapter exit.
+##
+## Like enemies, pickups are updated by level.gd. They check the distance to
+## Lumi each frame rather than using physics areas. The is_enemy/alive fields
+## exist only so generic loops over level.entities can safely skip them.
 
 const DU = preload("res://scripts/draw_util.gd")
 
 var level
 var kind := "heart"
+# index: checkpoint number, or memory fragment id (for fragments).
 var index := 0
 var lit := false
 var taken := false
@@ -16,16 +21,19 @@ var alive := false
 func _ready() -> void:
 	z_index = 3
 	t = randf() * 5.0
+	# Fragments already collected on an earlier run show as faded "ghosts".
 	if kind == "fragment" and Game.has_fragment(index):
 		taken = true
 
 
+## Pickups don't respawn when the player dies; nothing to reset.
 func reset() -> void:
 	pass
 
 
 func update(dt: float) -> void:
 	t += dt
+	# Skip anything far off-screen (no redraw, no collision check).
 	var cc: Vector2 = level.cam.center
 	if absf(position.x - cc.x) > 600.0 or absf(position.y - cc.y) > 400.0:
 		return
@@ -36,6 +44,7 @@ func update(dt: float) -> void:
 	var near: bool = pl.position.distance_to(position) < 26.0
 	match kind:
 		"checkpoint":
+			# Lanterns save progress and refill all hearts.
 			if near and level.current_cp != index:
 				lit = true
 				level.activate_checkpoint(self)
@@ -45,6 +54,7 @@ func update(dt: float) -> void:
 				level.fx.ring(position + Vector2(0, -18), Color("ffe7a8"), 60.0, 0.5)
 				level.hud.hint("Checkpoint — hearts restored", 2.0)
 		"heart":
+			# Hearts are left alone at full health, so they're still there when needed.
 			if near and not taken and pl.hp < pl.MAX_HP:
 				taken = true
 				pl.hp = min(pl.MAX_HP, pl.hp + 2)

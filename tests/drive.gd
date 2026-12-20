@@ -1,5 +1,12 @@
 extends Node
 ## Debug-only scripted test driver (enabled with -- --drive=<scenario>). Not used in normal play.
+##
+## How it works: it fakes button presses with Input.action_press/release and
+## overrides the aim point (player.aim_override), then prints the player's
+## state twice a second so a run can be checked from the console log.
+## Scenarios: edge, walk, grapple, strike, cheese (spam the grapple at a boss),
+## bosshit (strike only during windows), boss (auto-hit through a fight),
+## ui_title / ui_pause (open the controls panels for screenshots).
 var t := 0.0
 var scen := ""
 var step := 0
@@ -14,6 +21,7 @@ func _ready() -> void:
 	print("[drive] scenario ", scen)
 
 
+## Simulates holding (on) or releasing (off) an input action.
 func _press(a: String, on: bool) -> void:
 	if on:
 		Input.action_press(a)
@@ -21,6 +29,7 @@ func _press(a: String, on: bool) -> void:
 		Input.action_release(a)
 
 
+## The current level, or null when on the title/ending screen.
 func _level():
 	var m = Game.main
 	if m and m.current and m.current.get("player") != null:

@@ -1,5 +1,10 @@
 extends "res://scripts/boss.gd"
 ## Archivist Noor — chapter 3.
+##
+## Uses three signature attacks: star rings that freeze then home in
+## (_stars), walls of cards with one gap to slip through (_card_wall), and a
+## "clock" whose hands are lines of bullets sweeping around (_clock).
+## Four phases, the last needing only 2 strikes.
 
 const NAVY := Color("4d5fae")
 const GOLD := Color("f2c14e")
@@ -27,10 +32,12 @@ func tick(dt: float) -> void:
 	books_a += dt * 1.4
 
 
+## Ring of stars that pause mid-air, then all relaunch at Lumi.
 func _stars(n: int, spd: float, col: Color) -> void:
 	B.ring(position, n, spd, BS.STAR, col, randf() * TAU, {"stop_at": 0.55, "go_at": 1.15, "go_speed": 240.0, "spin": 5.0})
 
 
+## A vertical wall of cards sliding across the arena, with a gap at a random height.
 func _card_wall(from_left: bool) -> void:
 	var gap := randf_range(arena.position.y + 70.0, arena.end.y - 70.0)
 	var x := arena.position.x + 6.0 if from_left else arena.end.x - 6.0
@@ -42,6 +49,9 @@ func _card_wall(from_left: bool) -> void:
 		y += 22.0
 
 
+## Rotating clock hands made of bullets. hand_m (minute) and hand_h (hour)
+## turn at different speeds; `clock` tells _draw to show the clock face.
+## Returns false if interrupted, like wait().
 func _clock(dur: float, rate_m: float, rate_h: float) -> bool:
 	clock = true
 	var tt := 0.0
@@ -120,6 +130,8 @@ func run_phase(p: int) -> void:
 func _draw() -> void:
 	_draw_shadow_glow(GOLD, 42.0)
 	var bob := sin(t * 1.6) * 4.0
+	# Books behind her (upper half of the orbit) are drawn first, the rest
+	# last, so they appear to circle around her in 3D.
 	# orbiting books
 	for i in 5:
 		var a := books_a + i * TAU / 5.0

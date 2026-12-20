@@ -1,34 +1,63 @@
 extends Node2D
 ## Lumi: custom AABB platformer physics, grappling arm (swing / zip / strike), dash, burst, procedural animation.
+##
+## How it fits together:
+##   level.gd calls update(dt) every frame. update() reads input, then runs ONE
+##   state function (_normal, _swing, _zip_anchor, _zip_target or _dash) picked by
+##   `state`. Each state sets `vel`, then calls _move() to collide with the tile grid.
+##   The grappling hook runs as a separate small state machine (`hook_state`)
+##   alongside the body state, because the chain can be in flight while Lumi is
+##   still running or jumping normally.
+##   Everything is drawn by hand in _draw() (no sprites), which is why there is a
+##   large drawing section at the bottom.
 
 const DU = preload("res://scripts/draw_util.gd")
+# Body states. Only one is active at a time; update() dispatches on it.
+#   NORMAL     - running / jumping / falling / wall sliding
+#   SWING      - hanging from the hook like a pendulum
+#   ZIP_ANCHOR - being pulled straight to the hook point (dash pressed while swinging)
+#   ZIP_TARGET - flying at a grappled enemy or boss to "zip-strike" it
+#   DASH       - short invulnerable burst of speed
+#   DEAD       - death animation; input is ignored
 enum {NORMAL, SWING, ZIP_ANCHOR, ZIP_TARGET, DASH, DEAD}
 
+# --- Tuning values (pixels, seconds, pixels/second) ---
+# Half-width / half-height of Lumi's collision box. Position is the box centre.
 const HW := 7.0
 const HH := 15.0
+# Gravity, terminal fall speed, run speed and acceleration on ground (_G) vs air (_A).
+# Lower air acceleration makes jumps feel committed but still steerable.
 const GRAV := 1500.0
 const MAX_FALL := 640.0
 const RUN := 235.0
 const ACC_G := 2600.0
 const ACC_A := 1600.0
 const FRIC := 3000.0
+# COYOTE: you can still jump this long after walking off a ledge.
+# BUFFER: a jump pressed this long BEFORE landing still counts. Both make
+# controls feel forgiving rather than frame-perfect.
 const JUMP_V := 530.0
 const COYOTE := 0.1
 const BUFFER := 0.13
+# Wall slide speed cap and wall-jump push (X away from the wall, Y upward).
 const WALL_SLIDE := 120.0
 const WJ_X := 280.0
 const WJ_Y := 490.0
+# Dash speed, how long it lasts, and cooldown before the next one.
 const DASH_SPD := 620.0
 const DASH_T := 0.15
 const DASH_CD := 0.26
+# Hook: max reach, chain travel speed, and how hard left/right "pumps" a swing.
 const HOOK_RANGE := 340.0
 const HOOK_SPD := 3000.0
 const PUMP := 700.0
 const MAX_HP := 5
+# Invulnerability after a successful zip-strike, and how hard a boss knocks Lumi back.
 const STRIKE_GRACE_ENEMY := 0.6
 const STRIKE_GRACE_BOSS := 0.3
 const BOSS_BOUNCE := 540.0
 
+# Palette for the hand-drawn character.
 const C_SKIN := Color("ffe6d8")
 const C_HAIR := Color("eef0fa")
 const C_HAIR_D := Color("b9b8de")
@@ -39,42 +68,58 @@ const C_LEG := Color("2f2945")
 const C_METAL := Color("5a5f7a")
 const C_EYE := Color("2fc4b2")
 
+# Set by level.gd right after creation; gives access to tiles, fx, hud, etc.
 var level
 var vel := Vector2.ZERO
 var state := NORMAL
 var facing := 1
+# Ground / wall contact flags, refreshed every frame by _move() and _probe_walls().
+# was_ground lets us detect the exact frame of landing.
 var on_ground := false
 var was_ground := false
 var on_oneway := false
+# Countdown timers (seconds). Each one is decremented at the top of update().
 var coyote := 0.0
 var jump_buf := 0.0
 var wall_dir := 0
 var wall_lock := 0.0
+# One air dash per jump; refilled on landing, swinging or striking.
 var air_dashes := 1
 var dash_t := 0.0
 var dash_cd := 0.0
 var dash_dir := Vector2.RIGHT
+# invuln: seconds of damage immunity left. overdrive: 0-100 meter for the Burst.
 var invuln := 0.0
 var hp := MAX_HP
 var overdrive := 0.0
+# Last known safe standing spot; used to respawn after spikes or falling off the map.
 var safe_pos := Vector2.ZERO
 var safe_timer := 0.0
+# input_block ignores controls briefly (after respawn / cutscenes).
+# drop_t: while > 0 Lumi falls through one-way platforms.
 var input_block := 0.0
 var drop_t := 0.0
 
 var hook_state := 0  # 0 none, 1 flying, 2 attached, 3 retracting
+# hook_goal: where the hook is flying to. hook_target: enemy/boss node, if any.
+# hook_kind: "terrain", "ring", "enemy", "bad" (ungrappleable) or "miss".
+# anchor + rope_len describe the pendulum while swinging.
 var hook_pos := Vector2.ZERO
 var hook_goal := Vector2.ZERO
 var hook_target = null
 var hook_kind := ""
 var anchor := Vector2.ZERO
 var rope_len := 0.0
+# What the cursor is currently pointing at; drives the aim marker and ring highlight.
 var aim_ring = null
 var aim_kind := ""
 var aim_point := Vector2.ZERO
 var mouse_world := Vector2.ZERO
 var aim_override := Vector2.INF  # used by the test driver only
 
+# --- Animation-only state (affects visuals, never gameplay) ---
+# scarf/scarf_prev: a tiny rope simulation (Verlet) for the trailing scarf.
+# ghosts: afterimages left behind while dashing / zipping.
 var run_ph := 0.0
 var squash := Vector2.ONE
 var tilt := 0.0
@@ -95,14 +140,17 @@ func _ready() -> void:
 	_reset_scarf()
 
 
+## Collision box in world space.
 func rect() -> Rect2:
 	return Rect2(position.x - HW, position.y - HH, HW * 2.0, HH * 2.0)
 
 
+## Body centre: used as the "hit point" for bullets.
 func core() -> Vector2:
 	return position + Vector2(0, -2)
 
 
+## Where the hook leaves from (the mechanical hand).
 func hand_pos() -> Vector2:
 	return position + Vector2(facing * 4.0, -5.0)
 
@@ -121,12 +169,14 @@ func _reset_scarf() -> void:
 
 
 # ------------------------------------------------------------------ update
+## Main per-frame entry point, called by level.gd.
 func update(dt: float) -> void:
 	anim_t += dt
 	if state == DEAD:
 		_update_dead(dt)
 		queue_redraw()
 		return
+	# Tick down all timers so states can simply check "> 0".
 	invuln = max(0.0, invuln - dt)
 	dash_cd = max(0.0, dash_cd - dt)
 	wall_lock = max(0.0, wall_lock - dt)
@@ -134,11 +184,14 @@ func update(dt: float) -> void:
 	drop_t = max(0.0, drop_t - dt)
 	hurt_flash = max(0.0, hurt_flash - dt)
 	input_block = max(0.0, input_block - dt)
+	# Read input once, unless input is temporarily blocked.
 	var can := input_block <= 0.0
 	var inp := Vector2.ZERO
 	if can:
 		inp = Vector2(Input.get_axis("left", "right"), Input.get_axis("up", "down"))
 	mouse_world = get_global_mouse_position() if aim_override == Vector2.INF else aim_override
+	# Pressed-this-frame actions. The jump is only *buffered* here; the
+	# state functions decide whether it can actually happen.
 	_update_aim()
 	if can:
 		if Input.is_action_just_pressed("jump"):
@@ -149,6 +202,8 @@ func update(dt: float) -> void:
 			_try_dash(inp)
 		if Input.is_action_just_pressed("burst"):
 			_try_burst()
+	# The grapple is "hold to stay attached": letting go of the button
+	# releases the hook (a zip-strike finishes on its own, though).
 	if hook_state in [1, 2] and state != ZIP_TARGET and not Input.is_action_pressed("grapple"):
 		_release_hook()
 	match state:
@@ -162,13 +217,17 @@ func update(dt: float) -> void:
 			_zip_target(dt)
 		DASH:
 			_dash(dt)
+	# Things that run regardless of state.
 	_update_hook(dt)
 	_hazards(dt)
 	_anim(dt, inp)
 	queue_redraw()
 
 
+## Ground/air movement: running, variable-height jumps, wall slide and wall jump.
 func _normal(dt: float, inp: Vector2) -> void:
+	# Horizontal: accelerate toward the input speed. Right after a wall jump
+	# (wall_lock) we keep the current speed so the push-off isn't cancelled.
 	var target := inp.x * RUN
 	if wall_lock > 0.0:
 		target = vel.x
@@ -178,12 +237,16 @@ func _normal(dt: float, inp: Vector2) -> void:
 		else:
 			vel.x = move_toward(vel.x, target, ACC_G * dt)
 	else:
+		# In the air, don't brake hard if we're already faster than run speed
+		# (e.g. after a swing) - that preserves momentum, which feels great.
 		if absf(vel.x) > RUN and signf(vel.x) == signf(inp.x):
 			vel.x = move_toward(vel.x, target, 260.0 * dt)
 		elif inp.x == 0.0:
 			vel.x = move_toward(vel.x, 0.0, (180.0 if absf(vel.x) > RUN else 700.0) * dt)
 		else:
 			vel.x = move_toward(vel.x, target, ACC_A * dt)
+	# Variable jump height: releasing jump early makes gravity much stronger,
+	# and gravity is softened near the apex while held, for a floaty peak.
 	var g := GRAV
 	var held := Input.is_action_pressed("jump") and input_block <= 0.0
 	if vel.y < 0.0 and not held:
@@ -200,6 +263,8 @@ func _normal(dt: float, inp: Vector2) -> void:
 			step_t = 0.08
 			level.fx.dust(position + Vector2(wall_dir * HW, -4), 1)
 	# jumping
+	# Priority: drop through a one-way platform (down + jump) >
+	# normal/coyote jump > wall jump.
 	if jump_buf > 0.0:
 		if on_oneway and inp.y > 0.5 and on_ground:
 			drop_t = 0.25
@@ -234,6 +299,7 @@ func _jump(v: float) -> void:
 	level.fx.dust(position + Vector2(0, HH), 5)
 
 
+## Squash on landing, scaled by how hard we hit the ground. Also refills the air dash.
 func _land() -> void:
 	var hard: float = clamp(vel.y / MAX_FALL, 0.0, 1.0)
 	squash = Vector2(1.0 + 0.35 * max(hard, 0.4), 1.0 - 0.3 * max(hard, 0.4))
@@ -242,6 +308,7 @@ func _land() -> void:
 	level.fx.dust(position + Vector2(0, HH), 3 + int(hard * 5))
 
 
+## Checks for a wall 1.5px to either side (only while airborne) for wall slide/jump.
 func _probe_walls() -> void:
 	wall_dir = 0
 	if on_ground:
@@ -255,6 +322,10 @@ func _probe_walls() -> void:
 
 
 ## Swept AABB movement against the tile grid in small sub-steps.
+# Moving in steps of at most 5px stops fast movement from tunnelling through
+# thin walls. X and Y are resolved separately so Lumi can slide along surfaces.
+# When a step overlaps a solid tile we snap flush to the tile edge.
+# Returns true if anything blocked us.
 func _move(dt: float) -> bool:
 	was_ground = on_ground
 	var motion := vel * dt
@@ -276,6 +347,8 @@ func _move(dt: float) -> bool:
 				vel.x = 0.0
 				sm.x = 0.0
 				blocked = true
+		# One-way platforms are only solid when falling onto them from above,
+		# so we remember where our feet were before this step.
 		if sm.y != 0.0:
 			var prev_bottom := position.y + HH
 			position.y += sm.y
@@ -305,6 +378,8 @@ func _move(dt: float) -> bool:
 					sm.y = 0.0
 					on_ground = true
 					on_oneway = true
+	# Standing perfectly still produces no downward motion, so probe 1px below
+	# to keep on_ground true.
 	if not on_ground and vel.y >= 0.0:
 		var probe := Rect2(rect().position + Vector2(0, 1.0), rect().size)
 		if level.rect_solid(probe):
@@ -316,6 +391,10 @@ func _move(dt: float) -> bool:
 
 
 # ------------------------------------------------------------------ grapple
+## Picks what a hook fired from `origin` along direction `aim` would grab.
+## Rings and enemies get a "magnetism" corridor (wider with `assist`) so the
+## player doesn't need pixel-perfect aim. Enemies win over terrain because
+## zip-striking is the main attack.
 func _find_target(origin: Vector2, aim: Vector2, assist: float) -> Dictionary:
 	var ray: Dictionary = level.raycast(origin, aim, HOOK_RANGE)
 	var best := {"kind": "miss", "pos": ray.pos, "node": null, "dist": ray.dist}
@@ -323,6 +402,8 @@ func _find_target(origin: Vector2, aim: Vector2, assist: float) -> Dictionary:
 		best.kind = "terrain" if ray.tile == level.SOLID else "bad"
 	var tbest := {}
 	var tdist := INF
+	# Rings/enemies: project onto the aim line. `along` is distance down the
+	# line, the cross product is distance sideways from it.
 	for r in level.rings:
 		var v: Vector2 = r - origin
 		var along := v.dot(aim)
@@ -344,12 +425,15 @@ func _find_target(origin: Vector2, aim: Vector2, assist: float) -> Dictionary:
 			if level.line_clear(origin, e.position) or v.length() < e.radius + 30.0:
 				tbest = {"kind": "enemy", "pos": e.position, "node": e, "dist": along}
 				tdist = along
+	# Prefer a ring/enemy unless solid terrain is clearly in front of it.
 	if not tbest.is_empty():
 		if not ray.hit or tdist <= ray.dist + 30.0 or tbest.kind == "enemy":
 			return tbest
 	return best
 
 
+## Runs every frame so the aim marker shows what a click would grab.
+## Tries exact aim first, then a more generous assisted aim.
 func _update_aim() -> void:
 	var o := hand_pos()
 	var d := mouse_world - o
@@ -365,6 +449,8 @@ func _update_aim() -> void:
 	aim_ring = b.pos if b.kind == "ring" else null
 
 
+## Launches the hook toward whatever _find_target picks.
+## The hook flies for a few frames before anything attaches (see _update_hook).
 func _fire_hook() -> void:
 	if state == ZIP_TARGET or state == DEAD:
 		return
@@ -394,8 +480,10 @@ func _fire_hook() -> void:
 		facing = int(signf(d.x))
 
 
+## Hook state machine: 1 = flying, 2 = attached, 3 = retracting back to the hand.
 func _update_hook(dt: float) -> void:
 	if hook_state == 1:
+		# Homing: chase the enemy as it moves; give up if it died.
 		if hook_kind == "enemy":
 			if hook_target == null or not is_instance_valid(hook_target) or not hook_target.alive:
 				hook_state = 3
@@ -422,6 +510,8 @@ func _update_hook(dt: float) -> void:
 			hook_pos += d.normalized() * step
 
 
+## The hook reached its goal. Terrain/rings start a swing, enemies start a
+## zip-strike, and striped "bad" blocks just clang off.
 func _hook_arrive() -> void:
 	match hook_kind:
 		"terrain", "ring":
@@ -448,6 +538,8 @@ func _hook_arrive() -> void:
 			hook_state = 3
 
 
+## Grapple button released. Letting go of a swing gives a small speed boost
+## (and extra lift when rising) to reward well-timed releases.
 func _release_hook() -> void:
 	if hook_state == 1:
 		hook_state = 3
@@ -471,20 +563,27 @@ func _detach() -> void:
 		state = NORMAL
 
 
+## Pendulum swing. Gravity and steering are applied freely, then if Lumi
+## ends up beyond the rope length she is pulled back onto the circle and the
+## outward part of her velocity is removed. That "constraint" approach is
+## simpler and more stable than real pendulum maths.
 func _swing(dt: float, inp: Vector2) -> void:
 	vel.y += GRAV * dt
 	var d := position - anchor
 	var dist := d.length()
 	var n: Vector2 = d / maxf(dist, 0.001)
+	# Tangent = direction along the swing arc; left/right input pumps along it.
 	var tang := Vector2(-n.y, n.x)
 	if tang.x < 0.0:
 		tang = -tang
 	vel += tang * inp.x * PUMP * dt
+	# Up/down reels the chain in or out.
 	if inp.y < -0.3:
 		rope_len = max(26.0, rope_len - 280.0 * dt)
 	elif inp.y > 0.3:
 		rope_len = min(HOOK_RANGE + 20.0, rope_len + 220.0 * dt)
 	vel = vel.limit_length(1050.0)
+	# Jumping off a swing: big upward fling, keeps horizontal momentum.
 	if jump_buf > 0.0:
 		_detach()
 		vel.y = min(vel.y, 0.0) - 400.0
@@ -502,6 +601,7 @@ func _swing(dt: float, inp: Vector2) -> void:
 	if dist > rope_len and dist > 0.001:
 		n = d / dist
 		var target := anchor + n * rope_len
+		# Don't pull Lumi into a wall while enforcing the rope length.
 		var save := position
 		position = target
 		if level.rect_solid(rect()):
@@ -515,6 +615,8 @@ func _swing(dt: float, inp: Vector2) -> void:
 		_land()
 
 
+## Dash pressed while swinging: fly straight to the anchor, then pop upward.
+## zip_stuck bails out if a wall stops us from getting there.
 func _zip_anchor(dt: float) -> void:
 	var d := anchor - position
 	var dir := d.normalized()
@@ -531,6 +633,8 @@ func _zip_anchor(dt: float) -> void:
 		zip_stuck = 0.0
 
 
+## Flying at a grappled enemy/boss. Briefly invulnerable so the attack can't
+## be interrupted; strikes once close enough.
 func _zip_target(dt: float) -> void:
 	if hook_target == null or not is_instance_valid(hook_target) or not hook_target.alive:
 		_detach()
@@ -553,6 +657,8 @@ func _zip_target(dt: float) -> void:
 
 
 ## Grappled into a guarded boss: clang, bounce away, no damage and no invulnerability.
+# Used when the boss is guarded (is_exposed() is false), so players learn to
+# wait for an opening instead of spamming the grapple.
 func _deflect(t, dir: Vector2) -> void:
 	Game.sfx("clang")
 	Game.hitstop(40)
@@ -566,7 +672,10 @@ func _deflect(t, dir: Vector2) -> void:
 	invuln = 0.0
 
 
+## Zip-strike landed. Lots of "game feel" here: hitstop (tiny freeze),
+## screen shake, slash effect and a bounce away from the target.
 func _strike(t, dir: Vector2) -> void:
+	# Only bosses define is_exposed(); that's how bosses and enemies are told apart.
 	if t.has_method("is_exposed") and not t.is_exposed():
 		_deflect(t, dir)
 		return
@@ -593,6 +702,7 @@ func _strike(t, dir: Vector2) -> void:
 	squash = Vector2(0.7, 1.35)
 
 
+## Dash button. While swinging it becomes a zip to the anchor instead.
 func _try_dash(inp: Vector2) -> void:
 	if dash_cd > 0.0 or state == ZIP_TARGET or state == ZIP_ANCHOR:
 		return
@@ -623,6 +733,7 @@ func _try_dash(inp: Vector2) -> void:
 		facing = int(signf(d.x))
 
 
+## Fixed-speed dash. A jump during a grounded dash turns into a long "dash jump".
 func _dash(dt: float) -> void:
 	vel = dash_dir * DASH_SPD
 	_spawn_ghost(dt, 0.022)
@@ -634,12 +745,15 @@ func _dash(dt: float) -> void:
 		_jump(-JUMP_V * 0.95)
 		return
 	if dash_t <= 0.0:
+		# Bleed off speed at the end so the dash doesn't feel like sliding on ice.
 		state = NORMAL
 		vel *= 0.45
 		if dash_dir.y < 0.0:
 			vel.y *= 0.7
 
 
+## Overdrive Burst: clears all bullets, hits nearby enemies, damages the boss.
+## Only usable with a full meter, which is filled by grazing bullets and striking.
 func _try_burst() -> void:
 	if overdrive < 100.0:
 		level.hud.meter_nudge()
@@ -659,6 +773,7 @@ func _try_burst() -> void:
 		level.boss.take_burst()
 
 
+## Called by bullets.gd when a bullet passes close without hitting (a "graze").
 func on_graze(p: Vector2) -> void:
 	overdrive = min(100.0, overdrive + 3.5)
 	level.fx.sparkle(p, Color(1, 1, 1))
@@ -666,6 +781,7 @@ func on_graze(p: Vector2) -> void:
 
 
 # ------------------------------------------------------------------ damage
+## Hit by an enemy, contact or bullet. Ignored while invulnerable, dashing or zip-striking.
 func hurt(src: Vector2) -> void:
 	if invuln > 0.0 or state == DEAD or state == DASH or state == ZIP_TARGET:
 		return
@@ -683,12 +799,14 @@ func hurt(src: Vector2) -> void:
 	level.cam.shake(0.6)
 	Game.sfx("hurt")
 	level.hud.flash(Color(1, 0.2, 0.35, 0.45), 0.3)
+	# Clear nearby bullets so one mistake doesn't chain into several hits.
 	level.bullets.clear_radius(position, 100.0)
 	level.fx.burst(position, C_PINK, 10, 160.0)
 	if hp <= 0:
 		_die()
 
 
+## Spikes / falling out of the world: lose a heart and teleport back to safe_pos.
 func _hazard_hit() -> void:
 	if not Game.settings.invincible:
 		hp -= 1
@@ -708,6 +826,8 @@ func _hazard_hit() -> void:
 	level.fx.burst(position, Color.WHITE, 8, 80.0)
 
 
+## Per-frame hazard checks: spikes, falling off the map, touching enemies/boss,
+## and remembering the last safe place to stand.
 func _hazards(dt: float) -> void:
 	if state == DEAD:
 		return
@@ -727,6 +847,9 @@ func _hazards(dt: float) -> void:
 		var b = level.boss
 		if b != null and is_instance_valid(b) and b.alive and b.contact and position.distance_to(b.position) < b.radius + 4.0:
 			hurt(b.position)
+	# Only save a spot after standing on solid ground for 0.15s, with both feet
+	# supported and no spikes within 24px - otherwise the respawn point could be
+	# on a ledge edge or right next to the hazard that just hurt us.
 	# safe ground tracking
 	var feet_y := position.y + HH + 3.0
 	var supported: bool = level.solid_at(Vector2(position.x - HW + 1.0, feet_y)) and level.solid_at(Vector2(position.x + HW - 1.0, feet_y))
@@ -742,6 +865,7 @@ func _hazards(dt: float) -> void:
 		safe_timer = 0.0
 
 
+## Out of hearts: play the death spin and tell the level to handle respawn.
 func _die() -> void:
 	hp = 0
 	state = DEAD
@@ -763,6 +887,7 @@ func _update_dead(dt: float) -> void:
 	tilt += dt * 9.0 * -facing
 
 
+## Called by level.gd to put Lumi back at a checkpoint with full health.
 func respawn(p: Vector2) -> void:
 	position = p
 	vel = Vector2.ZERO
@@ -779,6 +904,7 @@ func respawn(p: Vector2) -> void:
 
 
 # ------------------------------------------------------------------ animation
+## Leaves an afterimage every `every` seconds (pass a huge value to disable).
 func _spawn_ghost(dt: float, every: float) -> void:
 	ghost_t -= dt
 	if ghost_t <= 0.0:
@@ -786,7 +912,8 @@ func _spawn_ghost(dt: float, every: float) -> void:
 		ghosts.append({"p": position, "f": facing, "life": 0.28, "tilt": tilt})
 
 
-func _anim(dt: float, inp: Vector2) -> void:
+## Purely visual: squash-and-stretch easing, body tilt, blinking, afterimages, scarf.
+func _anim(dt: float, _inp: Vector2) -> void:
 	squash = squash.lerp(Vector2.ONE, 1.0 - exp(-dt * 14.0))
 	var want_tilt := 0.0
 	match state:
@@ -817,6 +944,9 @@ func _anim(dt: float, inp: Vector2) -> void:
 	_scarf_update(dt)
 
 
+## Scarf physics: Verlet integration (velocity = position - previous position),
+## then a few passes pulling each segment back to max 4.2px from its neighbour.
+## Cheap, and gives a convincing cloth trail.
 func _scarf_update(dt: float) -> void:
 	var root := position + Vector2(-facing * 2.0, -7.0 * squash.y)
 	if scarf.is_empty():
@@ -841,6 +971,9 @@ func _scarf_update(dt: float) -> void:
 
 
 # ------------------------------------------------------------------ drawing
+## Draw order (back to front): afterimages, aim marker, chain, scarf, body.
+## The body is drawn in a transformed space: origin at the feet, flipped by
+## `facing`, tilted and squashed - so _draw_body can always draw facing right.
 func _draw() -> void:
 	# afterimages
 	for g in ghosts:
@@ -878,6 +1011,7 @@ func _draw() -> void:
 	draw_set_transform(Vector2.ZERO)
 
 
+## Chain made of alternating link rectangles plus a claw at the tip.
 func _draw_chain(a: Vector2, b: Vector2) -> void:
 	var d := b - a
 	var l := d.length()
@@ -915,6 +1049,8 @@ func _draw_scarf() -> void:
 		draw_circle(pts[i + 1], w * 0.5, C_SCARF.lightened(0.08 * (i % 2)))
 
 
+## Aim angle in the body's local (tilted, possibly mirrored) space, so the
+## mechanical arm visually points at the cursor/hook.
 func _local_aim_angle() -> float:
 	var target := mouse_world
 	if hook_state != 0:
@@ -925,6 +1061,8 @@ func _local_aim_angle() -> float:
 	return v.angle()
 
 
+## Draws Lumi from simple shapes. First picks limb angles for the current pose
+## (la/lb = front/back leg, arm_b = back arm), then layers parts back to front.
 func _draw_body() -> void:
 	# pose
 	var la := 0.0

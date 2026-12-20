@@ -1,5 +1,15 @@
 extends Node2D
 ## A playable chapter: tile world, entities, camera, HUD, dialogue, boss arena.
+##
+## Lifecycle: main.gd creates this node and calls setup(); _ready() then reads
+## the ASCII map for the chapter (levels.gd), builds every child node (tiles,
+## player, enemies, bullets, camera, HUD...) and plays the opening dialogue.
+## From then on _process() is the single game loop: it calls update(dt) on each
+## object in a fixed order instead of letting every node run its own _process().
+## That keeps the update order predictable and makes "freeze everything during
+## dialogue" a single flag (`frozen`).
+## Other scripts reach shared systems through their `level` reference
+## (level.player, level.fx, level.bullets, level.cam, level.hud ...).
 
 const DU = preload("res://scripts/draw_util.gd")
 const Story = preload("res://scripts/story.gd")
@@ -16,20 +26,26 @@ const BGS = preload("res://scripts/bg.gd")
 const ChunkS = preload("res://scripts/tile_chunk.gd")
 const RingsS = preload("res://scripts/rings.gd")
 const PauseS = preload("res://scripts/pause.gd")
+# Boss script per boss id.
 const BOSSES := {
 	"kettle": preload("res://scripts/boss_kettle.gd"),
 	"vesper": preload("res://scripts/boss_vesper.gd"),
 	"noor": preload("res://scripts/boss_noor.gd"),
 	"core": preload("res://scripts/boss_core.gd"),
 }
+# Which boss each chapter has, and its arena in TILE coordinates (x, y, w, h).
+# Entering the arena closes the gates and starts the fight.
 const BOSS_INFO := {
 	"steam": {"boss": "kettle", "arena": Rect2i(151, 19, 38, 21)},
 	"garden": {"boss": "vesper", "arena": Rect2i(171, 2, 38, 20)},
 	"archive": {"boss": "noor", "arena": Rect2i(13, 2, 38, 20)},
 	"heart": {"boss": "core", "arena": Rect2i(69, 6, 38, 20)},
 }
+# Visual theme and music track per chapter.
 const THEME_OF := {"prologue": "town", "steam": "steam", "garden": "garden", "archive": "archive", "heart": "heart"}
 const MUSIC_OF := {"prologue": "town", "steam": "steam", "garden": "garden", "archive": "archive", "heart": "final"}
+# Per-theme tile edge/highlight colours, decoration colour, and "tier"
+# (0-4, how far into the game we are; used to scale difficulty).
 const THEME_COL := {
 	"town": {"edge": Color("8a5a5a"), "hi": Color("ffe8d8"), "deco": Color("ffcf5c"), "tier": 0},
 	"steam": {"edge": Color("2c4a55"), "hi": Color("c7e8ea"), "deco": Color("ff9a5c"), "tier": 1},
@@ -38,6 +54,12 @@ const THEME_COL := {
 	"heart": {"edge": Color("a07890"), "hi": Color("ffffff"), "deco": Color("ff4d6d"), "tier": 4},
 }
 
+# Tile size in pixels, and the tile types stored in `grid`.
+#   SOLID  - normal ground, grappleable
+#   NOGR   - solid but NOT grappleable (striped blocks)
+#   ONEWAY - platform you can jump up through and drop down from
+#   SPIKE  - hurts on touch
+#   GATE   - boss arena door; solid only while gates_closed
 const T := 24.0
 enum {EMPTY, SOLID, NOGR, ONEWAY, SPIKE, GATE}
 
@@ -48,9 +70,12 @@ var tier := 0
 var start_checkpoint := -1
 var play_intro := false
 
+# Map size in tiles, and the tiles themselves as a flat array:
+# tile (x, y) lives at grid[y * w + x]. A flat byte array is compact and fast.
 var w := 0
 var h := 0
 var grid := PackedByteArray()
+# Child systems, created in _build_world() / _ready().
 var world: Node2D
 var player
 var bullets
@@ -62,6 +87,8 @@ var bg
 var rings_node
 var pause_layer
 var gate_node: Node2D
+# Everything parsed from the map. `triggers` are invisible zones that start
+# dialogue or show hints the first time Lumi walks into them.
 var entities: Array = []
 var checkpoints: Array = []
 var rings: Array = []
@@ -71,6 +98,8 @@ var boss_spawn := Vector2.ZERO
 var gates_closed := false
 var arena := Rect2()
 var boss = null
+# boss_pre_seen: skip the pre-fight dialogue when retrying after a death.
+# frozen: pauses gameplay (dialogue, death fade, boss intro) without pausing the tree.
 var boss_state := 0  # 0 none, 1 fighting, 2 defeated
 var boss_pre_seen := false
 var frozen := false
@@ -79,6 +108,7 @@ var ending := false
 var _textures := {}
 
 
+## Called by main.gd before the node enters the tree (so before _ready).
 func setup(idx: int, cp: int, intro := false) -> void:
 	chapter_idx = idx
 	chapter = Game.CHAPTERS[idx]
@@ -89,6 +119,7 @@ func setup(idx: int, cp: int, intro := false) -> void:
 
 
 func _ready() -> void:
+	# Pre-load this theme's tile textures once rather than every draw call.
 	_textures = {
 		"solid": Game.tex("tiles/%s_solid" % theme), "cap": Game.tex("tiles/%s_cap" % theme),
 		"nogr": Game.tex("tiles/%s_nogr" % theme), "oneway": Game.tex("tiles/%s_oneway" % theme),
@@ -117,7 +148,8 @@ func _ready() -> void:
 	pause_layer = PauseS.new()
 	pause_layer.level = self
 	add_child(pause_layer)
-	# placement
+	# Start at the saved checkpoint if there is one (lighting every lantern up
+	# to it), otherwise at the map's "P" marker.
 	current_cp = start_checkpoint
 	if current_cp >= 0 and current_cp < checkpoints.size():
 		for i in current_cp + 1:
@@ -125,6 +157,7 @@ func _ready() -> void:
 		player.position = checkpoints[current_cp].position + Vector2(0, -4)
 	else:
 		player.position = start_pos
+	# Debug: --x=<tile> --y=<tile> on the command line spawns Lumi there.
 	if Game.debug.has("x"):
 		player.position = Vector2(float(Game.debug.x) * T, float(Game.debug.y) * T)
 	player.safe_pos = player.position
@@ -134,6 +167,8 @@ func _ready() -> void:
 	_start_sequence()
 
 
+## Intro: optional prologue dialogue, chapter title card, then the chapter's
+## opening conversation (skipped when resuming from a checkpoint).
 func _start_sequence() -> void:
 	frozen = true
 	if play_intro:
@@ -149,6 +184,14 @@ func _start_sequence() -> void:
 
 
 # ------------------------------------------------------------------ map
+## Turns the ASCII map into the tile grid and spawns objects.
+## Map legend:
+##   #  solid       X  solid, not grappleable   =  one-way platform
+##   ^  spikes      G  boss gate                P  player start
+##   o  grapple ring    B  boss spawn           C  checkpoint lantern
+##   H  heart       M  memory fragment          E  chapter exit
+##   T/D/Y  turret / drone / spinner enemies
+##   1-9  story trigger (looked up in story.gd TRIGGERS for this chapter)
 func _parse_map() -> void:
 	var text: String = Levels.MAPS[chapter]
 	text = text.trim_prefix("\n").trim_suffix("\n")
@@ -159,6 +202,7 @@ func _parse_map() -> void:
 		w = max(w, l.length())
 	grid.resize(w * h)
 	grid.fill(EMPTY)
+	# Memory fragments get their global ids in the order they appear in the map.
 	var frag_ids: Array = Story.CHAPTER_FRAGMENTS.get(chapter, [])
 	var frag_i := 0
 	var trig: Dictionary = Story.TRIGGERS.get(chapter, {})
@@ -166,6 +210,7 @@ func _parse_map() -> void:
 		var l: String = lines[y]
 		for x in l.length():
 			var c := l[x]
+			# Centre of this tile in pixels.
 			var p := Vector2(x * T + T * 0.5, y * T + T * 0.5)
 			match c:
 				"#": grid[y * w + x] = SOLID
@@ -198,6 +243,8 @@ func _parse_map() -> void:
 					e.home = p
 					entities.append(e)
 				_:
+					# Triggers are a tall column (10 tiles up, 3 down) so they fire
+					# no matter how high Lumi jumps or swings past.
 					if c >= "1" and c <= "9" and trig.has(c):
 						var r := Rect2(x * T - T * 0.5, (y - 10) * T, T * 2.0, T * 13.0)
 						triggers.append({"rect": r, "data": trig[c], "fired": false})
@@ -206,7 +253,11 @@ func _parse_map() -> void:
 		arena = Rect2(a.position.x * T, a.position.y * T, a.size.x * T, a.size.y * T)
 
 
+## Creates all child nodes. Add order is draw order: tiles, gates, rings,
+## pickups/enemies, player, bullets, effects.
 func _build_world() -> void:
+	# Tiles are drawn in 24x24-tile chunks. Each chunk draws once and is then
+	# cached by Godot, which is much cheaper than redrawing the whole map.
 	var cs := 24
 	for cy in range(0, h, cs):
 		for cx in range(0, w, cs):
@@ -242,6 +293,8 @@ func _build_world() -> void:
 
 
 # ------------------------------------------------------------------ tile queries
+## Tile lookup with safe edges: off the left/right is a wall (keeps Lumi in
+## the level), above/below is empty (so she can jump above the top or fall out).
 func tile(tx: int, ty: int) -> int:
 	if tx < 0 or tx >= w:
 		return SOLID
@@ -258,6 +311,8 @@ func solid_at(p: Vector2) -> bool:
 	return is_solid_t(tile(floori(p.x / T), floori(p.y / T)))
 
 
+## True if any tile under the rectangle is solid. Used for all collision.
+## The -0.001 keeps a box that exactly touches a tile edge from counting it.
 func rect_solid(r: Rect2) -> bool:
 	var x0 := floori(r.position.x / T)
 	var x1 := floori((r.end.x - 0.001) / T)
@@ -284,6 +339,7 @@ func oneway_top(r: Rect2, prev_bottom: float) -> float:
 
 
 func rect_spike(r: Rect2) -> bool:
+	# Shrink 3px on each side so brushing the edge of a spike is forgiving.
 	var x0 := floori((r.position.x + 3) / T)
 	var x1 := floori((r.end.x - 3.001) / T)
 	var y0 := floori(r.position.y / T)
@@ -292,12 +348,15 @@ func rect_spike(r: Rect2) -> bool:
 		for tx in range(x0, x1 + 1):
 			if tile(tx, ty) == SPIKE:
 				var st := spike_dir(tx, ty)
+				# Only the pointy half of the tile hurts.
 				var hz := Rect2(tx * T + 2, ty * T + 12, T - 4, 12) if st > 0 else Rect2(tx * T + 2, ty * T, T - 4, 12)
 				if hz.intersects(r):
 					return true
 	return false
 
 
+## Spikes point away from whatever they're attached to: up if there's ground
+## below, down if hanging from a ceiling.
 func spike_dir(tx: int, ty: int) -> int:
 	if is_solid_t(tile(tx, ty + 1)):
 		return 1
@@ -307,6 +366,11 @@ func spike_dir(tx: int, ty: int) -> int:
 
 
 ## grid raycast; returns {hit, pos, tile, dist, normal}
+## This is the "DDA" grid walk: step from tile boundary to tile boundary along
+## the ray, so we check exactly the tiles it passes through (never skipping
+## one, never checking one twice). Used by the grapple and line-of-sight checks.
+## tdx/tdy = ray distance to cross one whole tile; tmx/tmy = distance to the next
+## vertical/horizontal tile edge.
 func raycast(from: Vector2, dir: Vector2, max_len: float) -> Dictionary:
 	var x := floori(from.x / T)
 	var y := floori(from.y / T)
@@ -343,6 +407,7 @@ func raycast(from: Vector2, dir: Vector2, max_len: float) -> Dictionary:
 	return {"hit": false, "pos": from + dir * max_len, "tile": EMPTY, "dist": max_len, "normal": Vector2.ZERO}
 
 
+## True if nothing solid blocks the straight line from a to b.
 func line_clear(a: Vector2, b: Vector2) -> bool:
 	var d := b - a
 	var l := d.length()
@@ -356,6 +421,8 @@ func world_rect() -> Rect2:
 
 
 # ------------------------------------------------------------------ main loop
+## The game loop. dt is capped at 1/30s so a lag spike can't make things
+## move far enough to pass through walls.
 func _process(delta: float) -> void:
 	var dt: float = min(delta, 1.0 / 30.0)
 	if not frozen:
@@ -370,10 +437,12 @@ func _process(delta: float) -> void:
 		_check_arena()
 	fx.update(dt)
 	cam.update(dt)
+	# Pause works even while frozen, but not during dialogue or a chapter change.
 	if Input.is_action_just_pressed("pause") and not dlg.active and not ending:
 		pause_layer.open()
 
 
+## Fires each story trigger once when Lumi first overlaps it.
 func _check_triggers() -> void:
 	var pr: Rect2 = player.rect()
 	for t in triggers:
@@ -404,6 +473,7 @@ func run_dialog(id: String) -> void:
 
 
 # ------------------------------------------------------------------ checkpoints / respawn
+## Called by a lantern pickup when touched; saves progress there.
 func activate_checkpoint(cp) -> void:
 	if current_cp == cp.index:
 		return
@@ -413,6 +483,7 @@ func activate_checkpoint(cp) -> void:
 	Game.save_game()
 
 
+## Called by the player on death: wait, fade out, respawn, fade back in.
 func player_died() -> void:
 	Game.data.deaths = int(Game.data.deaths) + 1
 	frozen = true
@@ -423,6 +494,9 @@ func player_died() -> void:
 	frozen = false
 
 
+## Reset the world to the last checkpoint. A boss in progress is removed
+## entirely and the arena re-opens; walking back in restarts it (from the
+## saved phase, see boss_phase_reached).
 func _respawn() -> void:
 	bullets.clear_all(false)
 	var p := start_pos
@@ -446,6 +520,7 @@ func _respawn() -> void:
 
 
 # ------------------------------------------------------------------ boss arena
+## Starts the boss fight once Lumi is fully inside the arena (not still in a doorway).
 func _check_arena() -> void:
 	if boss_state != 0 or arena.size == Vector2.ZERO:
 		return
@@ -455,6 +530,7 @@ func _check_arena() -> void:
 		_start_boss()
 
 
+## Close the gates, lock the camera to the arena, spawn the boss.
 func _start_boss() -> void:
 	boss_state = 1
 	frozen = true
@@ -487,15 +563,20 @@ func _start_boss() -> void:
 	boss.begin()
 
 
+## Bosses call this on each phase change; dying later resumes from that phase
+## so players don't have to replay the whole fight.
 func boss_phase_reached(p: int) -> void:
 	Game.data.boss_phase[chapter] = p
 	Game.save_game()
 
 
+## Boss beaten: clear bullets, let the moment breathe, play the closing
+## dialogue, then move on.
 func boss_defeated() -> void:
 	boss_state = 2
 	bullets.clear_all(true)
 	hud.boss_bar_hide()
+	# Lock input and make Lumi invulnerable while the explosion plays out.
 	Game.data.boss_phase.erase(chapter)
 	player.input_block = 3.0
 	player.invuln = 4.0
@@ -514,6 +595,7 @@ func boss_defeated() -> void:
 	complete_chapter()
 
 
+## Saves progress and loads the next chapter (or the ending after the last one).
 func complete_chapter() -> void:
 	if ending:
 		return
@@ -531,10 +613,11 @@ func complete_chapter() -> void:
 
 
 # ------------------------------------------------------------------ tile drawing (called by chunks)
+## Called by each tile_chunk.gd node to draw its rectangle of tiles.
+## Draws only edges facing empty space, so connected blocks look like one shape.
 func draw_tiles(ci: CanvasItem, r: Rect2i) -> void:
 	var tc: Dictionary = THEME_COL[theme]
 	var edge: Color = tc.edge
-	var hi: Color = tc.hi
 	var rnd := RandomNumberGenerator.new()
 	for ty in range(r.position.y, r.end.y):
 		for tx in range(r.position.x, r.end.x):
@@ -543,7 +626,8 @@ func draw_tiles(ci: CanvasItem, r: Rect2i) -> void:
 			var y := ty * T
 			match t:
 				SOLID, NOGR:
-					var key := "solid" if t == SOLID else "nogr"
+					# Pick one of 4 texture variants from the tile position, so the
+					# pattern looks random but is the same every redraw.
 					var v := (tx * 7 + ty * 13) % 4
 					if t == SOLID:
 						ci.draw_texture_rect_region(_textures.solid, Rect2(x, y, T, T), Rect2(v * 48, 0, 48, 48))
@@ -576,12 +660,14 @@ func draw_tiles(ci: CanvasItem, r: Rect2i) -> void:
 				EMPTY:
 					# decorations on top of exposed ground
 					if is_solid_t(tile(tx, ty + 1)) and tile(tx, ty + 1) == SOLID:
+						# Seed from the tile position so decorations stay put on redraw.
 						rnd.seed = tx * 92821 + ty * 7919
 						if rnd.randf() < 0.22:
 							_draw_deco(ci, Vector2(x + T * 0.5, y + T), rnd, tc.deco)
 
 
-func _draw_deco(ci: CanvasItem, p: Vector2, rnd: RandomNumberGenerator, col: Color) -> void:
+## Small per-theme props (lamps, plants, gears, flowers, books, crystals).
+func _draw_deco(ci: CanvasItem, p: Vector2, rnd: RandomNumberGenerator, _col: Color) -> void:
 	var k := rnd.randi() % 3
 	match theme:
 		"town":

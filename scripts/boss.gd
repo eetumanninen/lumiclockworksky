@@ -4,14 +4,25 @@ extends Node2D
 ## When a pattern ends it is EXPOSED for a few seconds; one strike lands a hit and closes the window.
 ## HP is counted in strikes. Subclasses set `phases` and `strikes` and implement run_phase(p),
 ## ending each pattern with `if not await expose(): return`.
+##
+## Attack patterns are written as plain async loops (see run_phase in each
+## boss), e.g. "shoot, wait 0.4s, shoot again". That reads like a script, but
+## raises a problem: when the phase changes, the OLD loop is still sleeping
+## and would keep firing when it wakes up. The fix is the `gen` (generation)
+## counter: every phase change or death bumps it, and wait() returns false if
+## `gen` changed while sleeping. Patterns therefore write
+##     if not await wait(0.4): return
+## after every pause, so stale loops quietly end themselves.
 
 const DU = preload("res://scripts/draw_util.gd")
 const BS = preload("res://scripts/bullets.gd")
 const Story = preload("res://scripts/story.gd")
+# Seconds the boss stays open to a strike after each pattern.
 const EXPOSE_TIME := 3.0
 const GOLD_GLOW := Color("ffd27a")
 
 var level
+# boss_name: shown on the HUD. bark_key: which story.gd BARKS list to use.
 var boss_name := "Warden"
 var bark_key := ""
 var strikes: Array = [3, 3, 3]   # strikes needed per phase
@@ -21,9 +32,12 @@ var radius := 40.0
 var alive := true
 var contact := true
 var phases: Array = []   # [{name, at}] ; `at` is filled in from `strikes`
+# phase: index into `phases`, or -1 before the fight. start_phase: resume point
+# after the player dies mid-fight (saved by level.gd).
 var phase := -1
 var start_phase := 0
 var gen := 0
+# target: where the boss is drifting to; move_k: how fast it gets there.
 var target := Vector2.ZERO
 var move_k := 2.5
 var t := 0.0
@@ -48,6 +62,8 @@ func _ready() -> void:
 	c = arena.get_center()
 	target = position
 	setup()
+	# A boss with strikes [3, 3, 3] has 9 HP. Phase 2 starts at 6/9 HP and
+	# phase 3 at 3/9 HP, so `at` is the HP fraction where each phase begins.
 	# derive phase thresholds from strike counts
 	var total := 0
 	for s in strikes:
@@ -65,10 +81,12 @@ func _ready() -> void:
 	overlay.draw.connect(_draw_overlay)
 
 
+## Override: set name, strikes, radius and phases.
 func setup() -> void:
 	pass
 
 
+## Called by level.gd after the intro dialogue, when the fight really begins.
 func begin() -> void:
 	started = true
 	var sp: int = clamp(start_phase, 0, phases.size() - 1)
@@ -77,10 +95,12 @@ func begin() -> void:
 	enter_phase(sp)
 
 
+## Can Lumi aim her grapple at the boss at all? (It may still be guarded.)
 func targetable() -> bool:
 	return alive and not dying and started
 
 
+## Can a strike actually do damage right now?
 func is_exposed() -> bool:
 	return exposed and alive and not dying
 
@@ -93,17 +113,20 @@ func update(dt: float) -> void:
 		expose_t -= dt
 	if dying:
 		die_t += dt
+		# Death throes: shake in place and pop explosions every 0.18s.
 		position += Vector2(randf_range(-2, 2), randf_range(-2, 2))
 		if fmod(die_t, 0.18) < dt:
 			level.fx.explode(position + Vector2(randf_range(-radius, radius), randf_range(-radius, radius)), Color("ffcf5c"), 0.8)
 			Game.sfx("explode", -4.0)
 	else:
+		# Drift toward `target` smoothly; slower while exposed so it's easier to hit.
 		position = position.lerp(target, 1.0 - exp(-dt * (move_k if not exposed else 1.2)))
 	tick(dt)
 	queue_redraw()
 	overlay.queue_redraw()
 
 
+## Override: per-frame boss-specific animation.
 func tick(_dt: float) -> void:
 	pass
 
@@ -133,6 +156,8 @@ func take_burst() -> void:
 	pass
 
 
+## Starts phase p: wipes the bullets, shows the spell-card name, saves progress,
+## and launches the new pattern loop. Bumping `gen` stops the previous loop.
 func enter_phase(p: int) -> void:
 	_close_window()
 	phase = p
@@ -150,10 +175,13 @@ func enter_phase(p: int) -> void:
 	run_phase(p)
 
 
+## Override: the attack pattern for phase p, usually an endless `while true` loop.
 func run_phase(_p: int) -> void:
 	pass
 
 
+## Like a timer, but returns false if the pattern should stop (phase changed,
+## boss died, or the node was freed while we were waiting).
 func wait(s: float) -> bool:
 	var g := gen
 	await get_tree().create_timer(s, false).timeout
@@ -163,6 +191,7 @@ func wait(s: float) -> bool:
 ## Opens a vulnerability window at the end of a pattern. Returns false if the phase changed
 ## (or the boss died) so the caller's pattern loop should stop.
 func expose() -> bool:
+	## While exposed, contact damage is turned off so the player can fly in safely.
 	if not alive or dying:
 		return false
 	var g := gen
@@ -173,6 +202,7 @@ func expose() -> bool:
 	target = position + Vector2(0, 26)
 	Game.sfx("pickup", 0.0, 1.25)
 	level.fx.ring(position, GOLD_GLOW, radius + 50.0, 0.5)
+	# Check every 0.05s whether the window was used (a strike closes it early).
 	while exposed and expose_t > 0.0:
 		if not await wait(0.05):
 			_close_window()
@@ -189,12 +219,15 @@ func _close_window() -> void:
 		contact = _contact_saved
 
 
+## Short taunt shown on the HUD at the start of later phases.
 func bark(i: int) -> void:
 	var arr: Array = Story.BARKS.get(bark_key, [])
 	if i >= 0 and i < arr.size():
 		level.hud.bark(arr[i])
 
 
+## Out of HP: stop all patterns, clear bullets, dramatic slow-mo, then
+## level.gd takes over the ending sequence.
 func die() -> void:
 	alive = false
 	dying = true
@@ -209,10 +242,12 @@ func die() -> void:
 	level.boss_defeated()
 
 
+## Shortcuts for subclasses.
 func aim() -> float:
 	return B.aim(position)
 
 
+## Random point inside the arena (upper part only if `top`), away from the walls.
 func rand_spot(top := true) -> Vector2:
 	var r := arena.grow(-90.0)
 	var y := randf_range(r.position.y, r.position.y + r.size.y * (0.45 if top else 1.0))
@@ -228,6 +263,7 @@ func fc(col: Color) -> Color:
 	return col
 
 
+## Soft coloured light behind the boss.
 func _draw_shadow_glow(col: Color, r: float) -> void:
 	var light: Texture2D = Game.tex("fx/light")
 	draw_texture_rect(light, Rect2(Vector2(-r, -r) * 1.6, Vector2(r, r) * 3.2), false, Color(col.r, col.g, col.b, 0.45))

@@ -1,5 +1,10 @@
 extends Node2D
 ## Ending: the dome opens, credits roll, epilogue at the memorial, stats.
+##
+## The whole ending is one async script in _run(): each step awaits the
+## previous one (dialogue, credits scroll, more dialogue). `scene` tells _draw()
+## which backdrop to paint; `st` is time since the current scene started.
+## Collecting all 8 memory fragments unlocks a secret epilogue line.
 
 const DialogS = preload("res://scripts/dialogue.gd")
 const Story = preload("res://scripts/story.gd")
@@ -23,6 +28,7 @@ func _ready() -> void:
 	dlg = DialogS.new()
 	add_child(dlg)
 	Input.mouse_mode = Input.MOUSE_MODE_HIDDEN
+	# Mark the game as beaten so Chapter Select unlocks everything.
 	Game.data.cleared = true
 	Game.data.chapter = Game.CHAPTERS.size()
 	Game.data.checkpoint = -1
@@ -35,6 +41,7 @@ func _run() -> void:
 	await dlg.run(Story.D.ending)
 	_set_scene("credits")
 	_build_credits()
+	# Credits scroll for 38s; holding advance speeds them up 6x.
 	var dur := 38.0
 	var el := 0.0
 	while el < dur:
@@ -46,6 +53,7 @@ func _run() -> void:
 	_set_scene("memorial")
 	await get_tree().create_timer(1.6).timeout
 	await dlg.run(Story.D.epilogue)
+	# Secret ending: Lumi's arm blinks (see `blink` in _draw).
 	if Game.data.fragments.size() >= 8:
 		blink = 1.0
 		await get_tree().create_timer(1.4).timeout
@@ -99,7 +107,7 @@ func _build_end() -> void:
 	var tsec := int(float(Game.data.time))
 	var rows := [
 		["THE END", 64, Color.WHITE],
-		["Time  %d:%02d:%02d" % [tsec / 3600, (tsec / 60) % 60, tsec % 60], 22, Color("fff0f6")],
+		["Time  %d:%02d:%02d" % [floori(tsec / 3600.0), floori(tsec / 60.0) % 60, tsec % 60], 22, Color("fff0f6")],
 		["Retries  %d" % int(Game.data.deaths), 22, Color("fff0f6")],
 		["Memories  %d / 8" % Game.data.fragments.size(), 22, Color("bdf3ff")],
 		["", 20, Color.WHITE],
@@ -116,6 +124,7 @@ func _build_end() -> void:
 	create_tween().tween_property(end_box, "modulate:a", 1.0, 1.5)
 
 
+## After the stats appear, any key or click returns to the title.
 func _input(e: InputEvent) -> void:
 	if can_leave and (e is InputEventKey or e is InputEventMouseButton) and e.is_pressed():
 		can_leave = false
@@ -128,9 +137,10 @@ func _process(delta: float) -> void:
 	queue_redraw()
 
 
-func _bg(name: String, speed: float, a := 1.0) -> void:
+## Draws a horizontally scrolling, tiling background.
+func _bg(bg_name: String, speed: float, a := 1.0) -> void:
 	var sz := Vector2(1072, 604)
-	var tex: Texture2D = Game.tex("bg/" + name)
+	var tex: Texture2D = Game.tex("bg/" + bg_name)
 	var ox := -fposmod(t * speed, sz.x)
 	for i in 2:
 		draw_texture_rect(tex, Rect2(Vector2(ox + i * sz.x, -32), sz), false, Color(1, 1, 1, a))
@@ -160,6 +170,7 @@ func _draw() -> void:
 			DU.ellipse(self, Vector2(480, 640), 640.0, 230.0, Color("7ddc8e"), 0.0)
 			DU.ellipse(self, Vector2(480, 650), 600.0, 210.0, Color("5fc47a"), 0.0)
 			# flowers
+			# Fixed seed: the same flowers appear in the same places every frame.
 			var rnd := RandomNumberGenerator.new()
 			rnd.seed = 7
 			for i in 40:
@@ -187,6 +198,7 @@ func _draw() -> void:
 			DU.poly(self, PackedVector2Array([lp + Vector2(-7, -30), lp + Vector2(7, -30), lp + Vector2(10, -10), lp + Vector2(-10, -10)]), Color("fff4e6"), 1.4)
 			DU.capsule(self, lp + Vector2(7, -26), lp + Vector2(12, -12), 6.0, Color("5a5f7a"), 1.3)
 			var glow := 0.0
+			# Two quick blinks every 1.6 seconds, like a signal.
 			if blink > 0.0:
 				glow = 1.0 if fmod(st, 1.6) < 0.12 or (fmod(st, 1.6) > 0.25 and fmod(st, 1.6) < 0.37) else 0.0
 			draw_circle(lp + Vector2(12, -12), 2.5 + glow * 2.0, Color(1, 0.5, 0.75, 0.6 + glow * 0.4))

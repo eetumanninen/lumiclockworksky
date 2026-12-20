@@ -1,5 +1,10 @@
 extends CanvasLayer
 ## Parallax background layers plus ambient particles per theme.
+##
+## Sits on canvas layer -10, so it's behind the world and doesn't move with
+## the camera. Parallax is faked by offsetting each layer by a fraction of the
+## camera position (far layer 5%, mid layer 18%). Ambient "motes" look
+## different per theme: petals, steam puffs, sparkles, embers or dust.
 var level
 var far: Texture2D
 var mid: Texture2D
@@ -24,6 +29,8 @@ func _process(delta: float) -> void:
 	node.queue_redraw()
 
 
+## Draws a background image twice side by side so it tiles endlessly as it scrolls.
+## Vertical movement is a small, clamped shift.
 func _layer(tex: Texture2D, factor: float, cam: Vector2, yfac: float) -> void:
 	var sz := Vector2(1072, 604)
 	var ox := -fposmod(cam.x * factor, sz.x)
@@ -44,6 +51,7 @@ func _draw_bg() -> void:
 		var p: Vector2 = m.p
 		var s: float = m.s
 		var par: float = m.d
+		# fposmod wraps particles around the screen edges, so they loop forever.
 		var x := fposmod(p.x - cam.x * par * 0.3 + sin(t * 0.5 + m.ph) * 20.0, 1000.0) - 20.0
 		var y := p.y
 		match th:
